@@ -77,10 +77,25 @@
         var mirrorGeneration = 0;
         var mirrorStream = null;
         var pendingRemoteCandidates = [];
-        var mirrorAudioEnabled = true;
+        var mirrorAudioEnabled = false;
         var activePresentation = 'idle'; // idle | image | caf | mirror
+        var presentationGeneration = 0;
+        var imageLoadGeneration = 0;
+        var imageLoadSucceeded = false;
 
         const FIXED_COVER_URL = './cover.png';
+
+        function applyMirrorAudioState() {
+            const muted = !mirrorAudioEnabled;
+            mirrorVideo.muted = muted;
+            mirrorVideo.defaultMuted = muted;
+            mirrorVideo.volume = 1;
+            if (muted) {
+                mirrorVideo.setAttribute('muted', '');
+            } else {
+                mirrorVideo.removeAttribute('muted');
+            }
+        }
 
         function showCover() {
             if (cover.getAttribute('src') !== FIXED_COVER_URL) cover.src = FIXED_COVER_URL;
@@ -94,16 +109,19 @@
         function showCastImage(url) {
             if (!url) return;
             activePresentation = 'image';
+            imageLoadGeneration += 1;
+            imageLoadSucceeded = false;
             cafMediaPending = false;
             cafMediaActive = false;
             hideMirrorLayer();
             hideCAFLayer();
-            if (castImage.src !== url) castImage.src = url;
+            if (castImage.getAttribute('src') !== url) castImage.src = url;
             castImage.classList.remove('hidden');
             hideCover();
         }
 
         function hideCastImage() {
+            imageLoadGeneration += 1;
             castImage.classList.add('hidden');
         }
 
@@ -140,8 +158,7 @@
                 });
             }
             mirrorStream = null;
-            mirrorVideo.muted = !mirrorAudioEnabled;
-            mirrorVideo.volume = 1;
+            applyMirrorAudioState();
             try { mirrorVideo.load(); } catch (e) {}
         }
 
@@ -193,6 +210,7 @@
         }
 
         function prepareMirrorPlayback() {
+            presentationGeneration += 1;
             activePresentation = 'mirror';
             cafMediaPending = false;
             cafMediaActive = false;
@@ -216,6 +234,7 @@
         }
 
         function showConnectedCover() {
+            presentationGeneration += 1;
             activePresentation = 'idle';
             mirroringActive = false;
             signalingServerIP = null;
@@ -257,9 +276,9 @@
             if (data.type === 'start' && data.signalingIP) {
                 signalingServerIP = data.signalingIP;
                 signalingServerPort = Number(data.signalingPort || 1118);
-                mirrorAudioEnabled = data.audioEnabled !== false && data.soundEnabled !== false;
-                mirrorVideo.muted = !mirrorAudioEnabled;
-                mirrorVideo.volume = 1;
+                // 未携带声音状态时按关闭处理，保证纯视频镜像可以自动播放。
+                mirrorAudioEnabled = data.audioEnabled === true || data.soundEnabled === true;
+                applyMirrorAudioState();
                 const generation = prepareMirrorPlayback();
                 connectWebRTC(signalingServerIP, signalingServerPort, generation);
             } else if (data.type === 'stop') {
@@ -276,6 +295,7 @@
             });
             context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
                 hasSenderConnected = false;
+                presentationGeneration += 1;
                 activePresentation = 'idle';
                 cafMediaPending = false;
                 cafMediaActive = false;
@@ -346,6 +366,7 @@
             playerManager.setMessageInterceptor(
                 cast.framework.messages.MessageType.LOAD,
                 (loadRequestData) => {
+                    presentationGeneration += 1;
                     try {
                         const media = loadRequestData && loadRequestData.media;
                         const contentId = media && media.contentId;
@@ -384,11 +405,17 @@
                 playerManager.setMessageInterceptor(
                     stopMessageType,
                     (stopRequestData) => {
+                        const stopGeneration = presentationGeneration;
+                        const stoppedPresentation = activePresentation;
                         setTimeout(() => {
-                            if (hasSenderConnected) {
+                            // CastService 切换媒体时会先 STOP 再 LOAD。若已有更新的 LOAD，
+                            // 这个 STOP 属于旧媒体，不能关闭刚显示的新图片。
+                            if (hasSenderConnected &&
+                                stopGeneration === presentationGeneration &&
+                                stoppedPresentation === activePresentation) {
                                 showConnectedCover();
                             }
-                        }, 0);
+                        }, 500);
                         return stopRequestData;
                     }
                 );
@@ -468,10 +495,23 @@
             hideCover();
         }, { passive: true });
 
+        castImage.addEventListener('load', () => {
+            if (activePresentation !== 'image') return;
+            imageLoadSucceeded = true;
+            castImage.classList.remove('hidden');
+            hideCover();
+        }, { passive: true });
+
         castImage.addEventListener('error', () => {
-            if (activePresentation === 'image') {
-                showConnectedCover();
-            }
+            if (activePresentation !== 'image') return;
+            const failedGeneration = imageLoadGeneration;
+            setTimeout(() => {
+                if (activePresentation === 'image' &&
+                    failedGeneration === imageLoadGeneration &&
+                    !imageLoadSucceeded) {
+                    showConnectedCover();
+                }
+            }, 1000);
         }, { passive: true });
 
         const options = new cast.framework.CastReceiverOptions();
@@ -488,8 +528,7 @@
         function playMirrorVideo(generation) {
             if (!isCurrentMirrorSession(generation)) return;
             mirrorVideo.autoplay = true;
-            mirrorVideo.muted = !mirrorAudioEnabled;
-            mirrorVideo.volume = 1;
+            applyMirrorAudioState();
             const playPromise = mirrorVideo.play();
             if (playPromise && typeof playPromise.catch === 'function') {
                 playPromise.catch((error) => {
