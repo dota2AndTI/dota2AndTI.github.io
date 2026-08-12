@@ -5,14 +5,14 @@
     <title>Screen Mirror Cast Receiver</title>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
-        body { background: #ff0000; overflow: hidden; }
+        body { background: #00ff00; overflow: hidden; }
         #cover {
             position: fixed;
             inset: 0;
             width: 100vw;
             height: 100vh;
             object-fit: contain;
-            background: #ff0000;
+            background: #00ff00;
             z-index: 10;
         }
         .media-video {
@@ -21,7 +21,7 @@
             width: 100vw;
             height: 100vh;
             object-fit: contain;
-            background: #ff0000;
+            background: #00ff00;
             z-index: 1;
         }
         #castImage {
@@ -30,7 +30,7 @@
             width: 100vw;
             height: 100vh;
             object-fit: contain;
-            background: #ff0000;
+            background: #00ff00;
             z-index: 2;
         }
         .hidden { display: none !important; }
@@ -40,7 +40,7 @@
     <img id="cover" class="hidden" alt="Cover" />
     <img id="castImage" class="hidden" alt="Cast Image" />
     <video id="cafVideo" class="media-video hidden" autoplay playsinline></video>
-    <video id="mirrorVideo" class="media-video hidden" autoplay playsinline muted></video>
+    <video id="mirrorVideo" class="media-video hidden" autoplay playsinline></video>
 
     <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
 
@@ -58,11 +58,18 @@
         var cafMediaActive = false;
         var cafMediaPending = false;
         var heartbeatTimer = null;
+        var reconnectTimer = null;
+        var disconnectRecoveryTimer = null;
+        var mirrorGeneration = 0;
+        var mirrorStream = null;
+        var pendingRemoteCandidates = [];
+        var mirrorAudioEnabled = true;
+        var activePresentation = 'idle'; // idle | image | caf | mirror
 
         const FIXED_COVER_URL = './cover.png';
 
         function showCover() {
-            if (cover.src !== FIXED_COVER_URL) cover.src = FIXED_COVER_URL;
+            if (cover.getAttribute('src') !== FIXED_COVER_URL) cover.src = FIXED_COVER_URL;
             cover.classList.remove('hidden');
         }
 
@@ -72,6 +79,7 @@
 
         function showCastImage(url) {
             if (!url) return;
+            activePresentation = 'image';
             cafMediaPending = false;
             cafMediaActive = false;
             hideMirrorLayer();
@@ -87,7 +95,7 @@
 
         function hideMirrorLayer() {
             mirrorVideo.classList.add('hidden');
-            mirrorVideo.srcObject = null;
+            resetMirrorMediaElement();
         }
 
         function showMirrorLayer() {
@@ -108,18 +116,58 @@
             cafVideo.classList.remove('hidden');
         }
 
-        function stopWebRTCConnection() {
-            stopHeartbeat();
-            if (ws) {
-                ws.onclose = null;
-                ws.close();
-                ws = null;
-            }
-            if (pc) {
-                pc.close();
-                pc = null;
-            }
+        function resetMirrorMediaElement() {
+            const stream = mirrorVideo.srcObject;
+            mirrorVideo.pause();
             mirrorVideo.srcObject = null;
+            if (stream && typeof stream.getTracks === 'function') {
+                stream.getTracks().forEach((track) => {
+                    try { track.stop(); } catch (e) {}
+                });
+            }
+            mirrorStream = null;
+            mirrorVideo.muted = !mirrorAudioEnabled;
+            mirrorVideo.volume = 1;
+            try { mirrorVideo.load(); } catch (e) {}
+        }
+
+        function closePeerConnection() {
+            const oldPC = pc;
+            pc = null;
+            pendingRemoteCandidates = [];
+            if (disconnectRecoveryTimer) {
+                clearTimeout(disconnectRecoveryTimer);
+                disconnectRecoveryTimer = null;
+            }
+            if (oldPC) {
+                oldPC.ontrack = null;
+                oldPC.onicecandidate = null;
+                oldPC.onconnectionstatechange = null;
+                oldPC.oniceconnectionstatechange = null;
+                try { oldPC.close(); } catch (e) {}
+            }
+            resetMirrorMediaElement();
+        }
+
+        function stopWebRTCConnection(invalidateGeneration) {
+            if (invalidateGeneration !== false) {
+                mirrorGeneration += 1;
+            }
+            stopHeartbeat();
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+            const oldWS = ws;
+            ws = null;
+            if (oldWS) {
+                oldWS.onopen = null;
+                oldWS.onmessage = null;
+                oldWS.onerror = null;
+                oldWS.onclose = null;
+                try { oldWS.close(); } catch (e) {}
+            }
+            closePeerConnection();
         }
 
         function stopCAFPlayback() {
@@ -131,6 +179,7 @@
         }
 
         function prepareMirrorPlayback() {
+            activePresentation = 'mirror';
             cafMediaPending = false;
             cafMediaActive = false;
             mirroringActive = true;
@@ -138,9 +187,11 @@
             stopWebRTCConnection();
             showMirrorLayer();
             showCover();
+            return mirrorGeneration;
         }
 
         function prepareCAFPlayback() {
+            activePresentation = 'caf';
             mirroringActive = false;
             signalingServerIP = null;
             cafMediaPending = true;
@@ -150,18 +201,26 @@
             hideCover();
         }
 
-        function closeWebRTC() {
+        function showConnectedCover() {
+            activePresentation = 'idle';
             mirroringActive = false;
             signalingServerIP = null;
+            cafMediaPending = false;
+            cafMediaActive = false;
             stopWebRTCConnection();
+            try { cafVideo.pause(); } catch (e) {}
+            hideCAFLayer();
+            hideCastImage();
             hideMirrorLayer();
-            if (!cafMediaActive && !cafMediaPending) {
-                showCover();
-            }
+            showCover();
+        }
+
+        function closeWebRTC() {
+            showConnectedCover();
         }
 
         function shouldShowIdleCover() {
-            return hasSenderConnected && !mirroringActive && !cafMediaActive && !cafMediaPending;
+            return hasSenderConnected && activePresentation === 'idle';
         }
 
         const context = cast.framework.CastReceiverContext.getInstance();
@@ -184,8 +243,11 @@
             if (data.type === 'start' && data.signalingIP) {
                 signalingServerIP = data.signalingIP;
                 signalingServerPort = Number(data.signalingPort || 1118);
-                prepareMirrorPlayback();
-                connectWebRTC(signalingServerIP, signalingServerPort);
+                mirrorAudioEnabled = data.audioEnabled !== false && data.soundEnabled !== false;
+                mirrorVideo.muted = !mirrorAudioEnabled;
+                mirrorVideo.volume = 1;
+                const generation = prepareMirrorPlayback();
+                connectWebRTC(signalingServerIP, signalingServerPort, generation);
             } else if (data.type === 'stop') {
                 closeWebRTC();
             }
@@ -200,6 +262,7 @@
             });
             context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
                 hasSenderConnected = false;
+                activePresentation = 'idle';
                 cafMediaPending = false;
                 cafMediaActive = false;
                 mirroringActive = false;
@@ -302,11 +365,36 @@
                 }
             );
 
+            const stopMessageType = cast.framework.messages.MessageType.STOP;
+            if (stopMessageType) {
+                playerManager.setMessageInterceptor(
+                    stopMessageType,
+                    (stopRequestData) => {
+                        setTimeout(() => {
+                            if (hasSenderConnected) {
+                                showConnectedCover();
+                            }
+                        }, 0);
+                        return stopRequestData;
+                    }
+                );
+            }
+
             playerManager.addEventListener(
                 cast.framework.events.EventType.PLAYER_STATE_CHANGED,
                 (event) => {
                     const state = event && (event.playerState || event.value);
-                    if (state && state !== 'IDLE') {
+                    if (activePresentation !== 'caf' || !state) {
+                        return;
+                    }
+                    const idleState = cast.framework.messages.PlayerState &&
+                        cast.framework.messages.PlayerState.IDLE;
+                    const isIdle = state === idleState || String(state).toUpperCase() === 'IDLE';
+                    if (isIdle && cafMediaPending && !cafMediaActive) {
+                        // LOAD 刚开始时可能先收到上一媒体的 IDLE，不能提前覆盖新媒体。
+                        return;
+                    }
+                    if (!isIdle) {
                         cafMediaPending = false;
                         cafMediaActive = true;
                         showCAFLayer();
@@ -314,21 +402,18 @@
                         return;
                     }
                     cafMediaActive = false;
-                    if (shouldShowIdleCover()) {
-                        hideCastImage();
-                        showCover();
-                    }
+                    cafMediaPending = false;
+                    showConnectedCover();
                 }
             );
 
             playerManager.addEventListener(
                 cast.framework.events.EventType.ERROR,
                 () => {
+                    if (activePresentation !== 'caf') return;
                     cafMediaPending = false;
                     cafMediaActive = false;
-                    if (shouldShowIdleCover()) {
-                        showCover();
-                    }
+                    showConnectedCover();
                 }
             );
         } catch (e) {
@@ -336,65 +421,155 @@
         }
 
         mirrorVideo.addEventListener('playing', () => {
-            hideCover();
+            if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                hideCover();
+            }
+        }, { passive: true });
+
+        mirrorVideo.addEventListener('loadeddata', () => {
+            if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                hideCover();
+            }
+        }, { passive: true });
+
+        mirrorVideo.addEventListener('resize', () => {
+            if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                hideCover();
+            }
+        }, { passive: true });
+
+        mirrorVideo.addEventListener('error', () => {
+            if (mirroringActive) showCover();
         }, { passive: true });
 
         cafVideo.addEventListener('playing', () => {
+            if (activePresentation !== 'caf') {
+                try { cafVideo.pause(); } catch (e) {}
+                hideCAFLayer();
+                return;
+            }
             cafMediaPending = false;
             cafMediaActive = true;
             hideCastImage();
             hideCover();
         }, { passive: true });
 
+        castImage.addEventListener('error', () => {
+            if (activePresentation === 'image') {
+                showConnectedCover();
+            }
+        }, { passive: true });
+
         const options = new cast.framework.CastReceiverOptions();
         options.disableIdleTimeout = true;
         context.start(options);
 
-        function connectWebRTC(ip, port) {
+        function isCurrentMirrorSession(generation, socket, peer) {
+            if (!mirroringActive || generation !== mirrorGeneration) return false;
+            if (socket && socket !== ws) return false;
+            if (peer && peer !== pc) return false;
+            return true;
+        }
+
+        function playMirrorVideo(generation) {
+            if (!isCurrentMirrorSession(generation)) return;
+            mirrorVideo.autoplay = true;
+            mirrorVideo.muted = !mirrorAudioEnabled;
+            mirrorVideo.volume = 1;
+            const playPromise = mirrorVideo.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch((error) => {
+                    console.error('Mirror playback failed:', error);
+                    if (isCurrentMirrorSession(generation)) showCover();
+                });
+            }
+        }
+
+        function waitForMirrorVideoFrame(generation) {
+            if (!isCurrentMirrorSession(generation)) return;
+            if (typeof mirrorVideo.requestVideoFrameCallback === 'function') {
+                mirrorVideo.requestVideoFrameCallback(() => {
+                    if (isCurrentMirrorSession(generation) &&
+                        mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                        hideCover();
+                    }
+                });
+                return;
+            }
+            setTimeout(() => {
+                if (isCurrentMirrorSession(generation) &&
+                    mirrorVideo.readyState >= 2 &&
+                    mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                    hideCover();
+                }
+            }, 250);
+        }
+
+        function connectWebRTC(ip, port, generation) {
+            if (!ip || !isCurrentMirrorSession(generation)) return;
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                return;
+            }
+
             const wsUrl = 'ws://' + ip + ':' + port;
-            ws = new WebSocket(wsUrl);
-            ws.binaryType = 'arraybuffer';
+            const socket = new WebSocket(wsUrl);
+            ws = socket;
+            socket.binaryType = 'arraybuffer';
 
-            ws.onopen = () => {
-                if (!mirroringActive) return;
-                if (!pc) {
-                    createPeerConnection();
+            socket.onopen = () => {
+                if (!isCurrentMirrorSession(generation, socket)) {
+                    try { socket.close(); } catch (e) {}
+                    return;
                 }
-                ws.send(JSON.stringify({ type: 'ready' }));
-                startHeartbeat();
+                createPeerConnection(generation, socket);
+                socket.send(JSON.stringify({ type: 'ready' }));
+                startHeartbeat(generation, socket);
             };
 
-            ws.onmessage = async (event) => {
+            socket.onmessage = async (event) => {
+                if (!isCurrentMirrorSession(generation, socket)) return;
                 if (typeof event.data !== 'string') return;
-                const message = JSON.parse(event.data);
+                let message;
+                try {
+                    message = JSON.parse(event.data);
+                } catch (error) {
+                    console.error('Invalid signaling message:', error);
+                    return;
+                }
                 if (message.type === 'offer') {
-                    await handleOffer(message);
+                    await handleOffer(message, generation, socket);
                 } else if (message.type === 'ice-candidate') {
-                    await handleIceCandidate(message);
+                    await handleIceCandidate(message, generation, socket);
                 }
             };
 
-            ws.onerror = (error) => {
+            socket.onerror = (error) => {
+                if (!isCurrentMirrorSession(generation, socket)) return;
                 console.error('WebSocket error:', error);
             };
 
-            ws.onclose = () => {
+            socket.onclose = () => {
+                if (!isCurrentMirrorSession(generation, socket)) return;
+                ws = null;
                 stopHeartbeat();
-                const ip = signalingServerIP;
-                const port = signalingServerPort;
-                setTimeout(() => {
-                    if (mirroringActive && ip) {
-                        connectWebRTC(ip, port);
+                closePeerConnection();
+                showCover();
+                if (reconnectTimer) clearTimeout(reconnectTimer);
+                reconnectTimer = setTimeout(() => {
+                    reconnectTimer = null;
+                    if (isCurrentMirrorSession(generation) && signalingServerIP) {
+                        connectWebRTC(signalingServerIP, signalingServerPort, generation);
                     }
                 }, 3000);
             };
         }
 
-        function startHeartbeat() {
+        function startHeartbeat(generation, socket) {
             stopHeartbeat();
             heartbeatTimer = setInterval(() => {
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+                if (isCurrentMirrorSession(generation, socket) &&
+                    socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
                 }
             }, 10000);
         }
@@ -406,34 +581,49 @@
             }
         }
 
-        function createPeerConnection() {
-            if (pc) {
-                pc.close();
-                pc = null;
-            }
+        function createPeerConnection(generation, socket) {
+            closePeerConnection();
+            pendingRemoteCandidates = [];
+            mirrorStream = new MediaStream();
 
-            pc = new RTCPeerConnection({
+            const peer = new RTCPeerConnection({
                 iceServers: [
                     { urls: 'stun:stun.l.google.com:19302' },
                     { urls: 'stun:stun1.l.google.com:19302' }
                 ]
             });
+            pc = peer;
 
-            pc.ontrack = (event) => {
-                if (!mirroringActive) return;
+            peer.ontrack = (event) => {
+                if (!isCurrentMirrorSession(generation, socket, peer)) return;
+                const incomingTracks = event.streams && event.streams[0]
+                    ? event.streams[0].getTracks()
+                    : [event.track];
+                incomingTracks.forEach((track) => {
+                    if (!mirrorStream.getTracks().some((existing) => existing.id === track.id)) {
+                        mirrorStream.addTrack(track);
+                    }
+                });
+                event.track.onended = () => {
+                    if (isCurrentMirrorSession(generation, socket, peer) &&
+                        event.track.kind === 'video') {
+                        showCover();
+                    }
+                };
                 showMirrorLayer();
-                if (event.streams && event.streams[0]) {
-                    mirrorVideo.srcObject = event.streams[0];
+                if (mirrorVideo.srcObject !== mirrorStream) {
+                    mirrorVideo.srcObject = mirrorStream;
                 }
+                playMirrorVideo(generation);
                 if (event.track.kind === 'video') {
-                    mirrorVideo.play().catch((e) => console.error('Mirror playback failed:', e));
-                    hideCover();
+                    waitForMirrorVideoFrame(generation);
                 }
             };
 
-            pc.onicecandidate = (event) => {
-                if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
+            peer.onicecandidate = (event) => {
+                if (!isCurrentMirrorSession(generation, socket, peer)) return;
+                if (event.candidate && socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({
                         type: 'ice-candidate',
                         candidate: {
                             candidate: event.candidate.candidate,
@@ -444,29 +634,74 @@
                 }
             };
 
-            pc.onconnectionstatechange = () => {
-                if (!mirroringActive || !pc) return;
-                if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            peer.onconnectionstatechange = () => {
+                if (!isCurrentMirrorSession(generation, socket, peer)) return;
+                const state = peer.connectionState;
+                if (state === 'connected') {
+                    if (disconnectRecoveryTimer) {
+                        clearTimeout(disconnectRecoveryTimer);
+                        disconnectRecoveryTimer = null;
+                    }
+                    playMirrorVideo(generation);
+                    return;
+                }
+                if (state === 'failed') {
                     showCover();
+                    if (socket.readyState === WebSocket.OPEN ||
+                        socket.readyState === WebSocket.CONNECTING) {
+                        socket.close();
+                    }
+                    return;
+                }
+                if (state === 'disconnected') {
+                    showCover();
+                    if (disconnectRecoveryTimer) clearTimeout(disconnectRecoveryTimer);
+                    disconnectRecoveryTimer = setTimeout(() => {
+                        disconnectRecoveryTimer = null;
+                        if (isCurrentMirrorSession(generation, socket, peer) &&
+                            peer.connectionState === 'disconnected') {
+                            try { socket.close(); } catch (e) {}
+                        }
+                    }, 2000);
                 }
             };
+
+            peer.oniceconnectionstatechange = () => {
+                if (!isCurrentMirrorSession(generation, socket, peer)) return;
+                if (peer.iceConnectionState === 'failed') {
+                    showCover();
+                    try { socket.close(); } catch (e) {}
+                }
+            };
+
+            return peer;
         }
 
-        async function handleOffer(message) {
-            if (!mirroringActive) return;
-            if (!pc) {
-                createPeerConnection();
+        async function handleOffer(message, generation, socket) {
+            if (!isCurrentMirrorSession(generation, socket)) return;
+            let peer = pc;
+            if (!peer || peer.signalingState !== 'stable' || peer.remoteDescription) {
+                peer = createPeerConnection(generation, socket);
             }
 
             try {
-                await pc.setRemoteDescription(new RTCSessionDescription({
+                await peer.setRemoteDescription(new RTCSessionDescription({
                     type: 'offer',
                     sdp: message.sdp
                 }));
-                const answer = await pc.createAnswer();
-                await pc.setLocalDescription(answer);
-                if (ws && ws.readyState === WebSocket.OPEN) {
-                    ws.send(JSON.stringify({
+                if (!isCurrentMirrorSession(generation, socket, peer)) return;
+
+                const queuedCandidates = pendingRemoteCandidates;
+                pendingRemoteCandidates = [];
+                for (const candidate of queuedCandidates) {
+                    await peer.addIceCandidate(new RTCIceCandidate(candidate));
+                }
+
+                const answer = await peer.createAnswer();
+                await peer.setLocalDescription(answer);
+                if (isCurrentMirrorSession(generation, socket, peer) &&
+                    socket.readyState === WebSocket.OPEN) {
+                    socket.send(JSON.stringify({
                         type: 'answer',
                         sdp: answer.sdp
                     }));
@@ -476,10 +711,15 @@
             }
         }
 
-        async function handleIceCandidate(message) {
-            if (!pc || !mirroringActive) return;
+        async function handleIceCandidate(message, generation, socket) {
+            if (!message.candidate || !isCurrentMirrorSession(generation, socket)) return;
+            const peer = pc;
+            if (!peer || !peer.remoteDescription) {
+                pendingRemoteCandidates.push(message.candidate);
+                return;
+            }
             try {
-                await pc.addIceCandidate(new RTCIceCandidate(message.candidate));
+                await peer.addIceCandidate(new RTCIceCandidate(message.candidate));
             } catch (error) {
                 console.error('Failed to add ICE candidate:', error);
             }
