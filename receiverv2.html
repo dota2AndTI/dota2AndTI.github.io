@@ -38,6 +38,9 @@
                     background-color: #000000 !important;
                     z-index: 1;
                 }
+                #mirrorVideo {
+                    z-index: 3;
+                }
                 #castImage {
                     position: fixed;
                     inset: 0;
@@ -131,9 +134,13 @@
                 hideCover();
             }
             
-            function hideCastImage() {
+            function hideCastImage(clearSource) {
                 imageLoadGeneration += 1;
                 castImage.classList.add('hidden');
+                if (clearSource) {
+                    castImage.removeAttribute('src');
+                    try { castImage.src = ''; } catch (e) {}
+                }
             }
             
             function hideMirrorLayer() {
@@ -144,7 +151,8 @@
             function showMirrorLayer() {
                 cafMediaPending = false;
                 cafMediaActive = false;
-                hideCastImage();
+                // 镜像必须彻底清掉图片层，否则 z-index 更高的图片会继续遮住画面。
+                hideCastImage(true);
                 hideCAFLayer();
                 mirrorVideo.classList.remove('hidden');
             }
@@ -154,7 +162,7 @@
             }
             
             function showCAFLayer() {
-                hideCastImage();
+                hideCastImage(true);
                 hideMirrorLayer();
                 cafVideo.classList.remove('hidden');
             }
@@ -226,7 +234,12 @@
                 cafMediaPending = false;
                 cafMediaActive = false;
                 mirroringActive = true;
-                stopCAFPlayback();
+                imageLoadSucceeded = false;
+                hideCastImage(true);
+                try { cafVideo.pause(); } catch (e) {}
+                hideCAFLayer();
+                // 不要在镜像启动时调用 playerManager.stop()：
+                // 延迟 STOP 回调可能把刚进入的镜像会话清掉。
                 stopWebRTCConnection();
                 showMirrorLayer();
                 showCover();
@@ -254,7 +267,7 @@
                 stopWebRTCConnection();
                 try { cafVideo.pause(); } catch (e) {}
                 hideCAFLayer();
-                hideCastImage();
+                hideCastImage(true);
                 hideMirrorLayer();
                 showCover();
             }
@@ -314,7 +327,7 @@
                     stopCAFPlayback();
                     stopWebRTCConnection();
                     hideCover();
-                    hideCastImage();
+                    hideCastImage(true);
                     hideMirrorLayer();
                     hideCAFLayer();
                 });
@@ -373,61 +386,61 @@
                 }
                 
                 playerManager.setMessageInterceptor(
-                    cast.framework.messages.MessageType.LOAD,
-                    (loadRequestData) => {
-                        presentationGeneration += 1;
-                        try {
-                            const media = loadRequestData && loadRequestData.media;
-                            const contentId = media && (media.contentId || media.contentUrl || media.entity);
-                            const contentType = (media && media.contentType) ? String(media.contentType).toLowerCase() : '';
-                            const metadata = media && media.metadata;
-                            const contentUrl = String(contentId || '');
-                            const isVideo =
-                                contentType.startsWith('video/') ||
-                                contentType.startsWith('audio/') ||
-                                contentType.includes('mpegurl') ||
-                                looksLikeVideoUrl(contentUrl);
-                            const isImage = !isVideo && (
-                                contentType.startsWith('image/') ||
-                                isPhotoMetadata(metadata) ||
-                                looksLikeImageUrl(contentUrl)
-                            );
-
-                            if (isImage && contentUrl) {
-                                showCastImage(contentUrl);
-                                // 图片由自定义 <img> 展示，阻止 CAF 默认 LOAD（否则会失败/IDLE 并清屏）。
-                                return null;
-                            }
-
-                            if (contentUrl) {
-                                prepareCAFPlayback();
-                            }
-                        } catch (e) {
-                        }
-                        return loadRequestData;
-                    }
-                );
-
-                const stopMessageType = cast.framework.messages.MessageType.STOP;
-                if (stopMessageType) {
-                    playerManager.setMessageInterceptor(
-                        stopMessageType,
-                        (stopRequestData) => {
-                            const stopGeneration = presentationGeneration;
-                            const stoppedPresentation = activePresentation;
-                            setTimeout(() => {
-                                // CastService 切换媒体时会先 STOP 再 LOAD。
-                                // 图片展示期间忽略 CAF STOP，避免闪一下后被清掉。
-                                if (!hasSenderConnected) return;
-                                if (activePresentation === 'image') return;
-                                if (stopGeneration !== presentationGeneration) return;
-                                if (stoppedPresentation !== activePresentation) return;
-                                showConnectedCover();
-                            }, 500);
-                            return stopRequestData;
-                        }
-                    );
-                }
+                                                    cast.framework.messages.MessageType.LOAD,
+                                                    (loadRequestData) => {
+                                                        presentationGeneration += 1;
+                                                        try {
+                                                            const media = loadRequestData && loadRequestData.media;
+                                                            const contentId = media && (media.contentId || media.contentUrl || media.entity);
+                                                            const contentType = (media && media.contentType) ? String(media.contentType).toLowerCase() : '';
+                                                            const metadata = media && media.metadata;
+                                                            const contentUrl = String(contentId || '');
+                                                            const isVideo =
+                                                            contentType.startsWith('video/') ||
+                                                            contentType.startsWith('audio/') ||
+                                                            contentType.includes('mpegurl') ||
+                                                            looksLikeVideoUrl(contentUrl);
+                                                            const isImage = !isVideo && (
+                                                                                         contentType.startsWith('image/') ||
+                                                                                         isPhotoMetadata(metadata) ||
+                                                                                         looksLikeImageUrl(contentUrl)
+                                                                                         );
+                                                                                         
+                                                                                         if (isImage && contentUrl) {
+                                                                                             showCastImage(contentUrl);
+                                                                                             // 图片由自定义 <img> 展示，阻止 CAF 默认 LOAD（否则会失败/IDLE 并清屏）。
+                                                                                             return null;
+                                                                                         }
+                                                                                         
+                                                                                         if (contentUrl) {
+                                                                                             prepareCAFPlayback();
+                                                                                         }
+                                                        } catch (e) {
+                                                        }
+                                                        return loadRequestData;
+                                                    }
+                                                    );
+                                                    
+                                                    const stopMessageType = cast.framework.messages.MessageType.STOP;
+                                                    if (stopMessageType) {
+                                                        playerManager.setMessageInterceptor(
+                                                                                            stopMessageType,
+                                                                                            (stopRequestData) => {
+                                                                                                const stopGeneration = presentationGeneration;
+                                                                                                const stoppedPresentation = activePresentation;
+                                                                                                setTimeout(() => {
+                                                                                                    // CastService 切换媒体时会先 STOP 再 LOAD。
+                                                                                                    // 图片/镜像展示期间忽略 CAF STOP，避免误清屏或把上层图片留住。
+                                                                                                    if (!hasSenderConnected) return;
+                                                                                                    if (activePresentation === 'image' || activePresentation === 'mirror' || mirroringActive) return;
+                                                                                                    if (stopGeneration !== presentationGeneration) return;
+                                                                                                    if (stoppedPresentation !== activePresentation) return;
+                                                                                                    showConnectedCover();
+                                                                                                }, 500);
+                                                                                                return stopRequestData;
+                                                                                            }
+                                                                                            );
+                                                    }
                                                     
                                                     playerManager.addEventListener(
                                                                                    cast.framework.events.EventType.PLAYER_STATE_CHANGED,
@@ -470,18 +483,21 @@
             
             mirrorVideo.addEventListener('playing', () => {
                 if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                    hideCastImage(true);
                     hideCover();
                 }
             }, { passive: true });
             
             mirrorVideo.addEventListener('loadeddata', () => {
                 if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                    hideCastImage(true);
                     hideCover();
                 }
             }, { passive: true });
             
             mirrorVideo.addEventListener('resize', () => {
                 if (mirroringActive && mirrorVideo.videoWidth > 0 && mirrorVideo.videoHeight > 0) {
+                    hideCastImage(true);
                     hideCover();
                 }
             }, { passive: true });
@@ -498,12 +514,15 @@
                 }
                 cafMediaPending = false;
                 cafMediaActive = true;
-                hideCastImage();
+                hideCastImage(true);
                 hideCover();
             }, { passive: true });
             
             castImage.addEventListener('load', () => {
-                if (activePresentation !== 'image') return;
+                if (activePresentation !== 'image') {
+                    hideCastImage(true);
+                    return;
+                }
                 imageLoadSucceeded = true;
                 castImage.classList.remove('hidden');
                 hideCover();
@@ -671,6 +690,7 @@
                     if (mirrorVideo.srcObject !== mirrorStream) {
                         mirrorVideo.srcObject = mirrorStream;
                     }
+                    hideCastImage(true);
                     playMirrorVideo(generation);
                     if (event.track.kind === 'video') {
                         waitForMirrorVideoFrame(generation);
