@@ -1,0 +1,905 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Screen Mirror Cast Receiver</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #000000; overflow: hidden; }
+        #cover {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            background: #000000;
+            z-index: 10;
+        }
+        .media-video {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            background: #000000;
+            z-index: 1;
+        }
+        #castImage {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            object-fit: contain;
+            background: #ff0000;
+            z-index: 2;
+        }
+        /* 镜像层独立提到最上层并强制铺满：封面/投图/CAF 任何一层都不能压住镜像。
+           镜像元素默认带 hidden，未进入镜像会话时不参与渲染，抬高层级不影响待机画面。 */
+        #mirrorVideo {
+            position: fixed;
+            inset: 0;
+            width: 100vw;
+            height: 100vh;
+            max-width: none;
+            max-height: none;
+            object-fit: contain;
+            background: #000000;
+            z-index: 30;
+        }
+        .hidden { display: none !important; }
+    </style>
+</head>
+<body>
+    <img id="cover" class="hidden" alt="Cover" />
+    <img id="castImage" class="hidden" alt="Cast Image" />
+    <video id="cafVideo" class="media-video hidden" autoplay playsinline></video>
+    <video id="mirrorVideo" class="media-video hidden" autoplay playsinline muted></video>
+
+    <script src="//www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js"></script>
+
+    <script>
+        const cafVideo = document.getElementById('cafVideo');
+        const mirrorVideo = document.getElementById('mirrorVideo');
+        const cover = document.getElementById('cover');
+        const castImage = document.getElementById('castImage');
+
+        // 接收端可能在运行时重置媒体元素属性（CAF 接管播放器后尤其常见），
+        // 这里显式再设一遍，保证自动播放不被策略拦下。
+        mirrorVideo.muted = true;
+        mirrorVideo.autoplay = true;
+        mirrorVideo.setAttribute('playsinline', '');
+        mirrorVideo.setAttribute('webkit-playsinline', '');
+
+        var pc = null;
+        var ws = null;
+        var signalingServerIP = null;
+        var signalingServerPort = 1118;
+        var mirroringActive = false;
+        var cafMediaActive = false;
+        var cafMediaPending = false;
+        var heartbeatTimer = null;
+
+        // 镜像音频：ReplayKit PCM 经信令 WebSocket 二进制帧送达，这里用 Web Audio 排程播放。
+        // WebRTC 只传视频，避免 VoIP 音频会话打断手机本机播放。
+        const MIRROR_AUDIO_JITTER = 0.15;
+        var mirrorAudioCtx = null;
+        var mirrorAudioAnchorCtx = 0;
+        var mirrorAudioAnchorPts = 0;
+        var mirrorAudioStarted = false;
+        // 视频轨就绪前先丢弃音频，避免电视还在封面/黑屏时先出声。
+        var mirrorVideoLive = false;
+
+        // 出画状态与重连控制：断连先等恢复窗口，失败/超时才重连，避免画面已经恢复但封面一直盖着。
+        const MIRROR_NEGOTIATION_TIMEOUT_MS = 10000;
+        // 发出 ready 后等 offer 的窗口：首次镜像时消息可能丢在链路早期，
+        // 3 秒收不到就补发 ready，比整轮 10 秒超时重建快得多。
+        const MIRROR_OFFER_WAIT_MS = 3000;
+        const MIRROR_READY_RESEND_MAX = 2;
+        // 连接已建立但画面迟迟不来时的重挂间隔（重挂镜像层 + 重新绑定远端视频轨）。
+        const MIRROR_FRAME_STALL_REATTACH_MS = 3000;
+        const MIRROR_DISCONNECT_GRACE_MS = 4000;
+        const MIRROR_RESTART_DELAY_MS = 1500;
+        const MIRROR_MAX_RESTARTS = 3;
+        var coverTimer = null;
+        var negotiationTimer = null;
+        var offerWaitTimer = null;
+        var restartTimer = null;
+        var playRetryTimer = null;
+        var mirrorFrameWatch = null;
+        var restartCount = 0;
+        var readyResendCount = 0;
+        var offerReceived = false;
+        var frameStallSince = 0;
+        var firstFrameSeen = false;
+        var pendingRemoteCandidates = [];
+        var signalingChain = Promise.resolve();
+        var wsGeneration = 0;
+
+        const FIXED_COVER_URL = './cover.png';
+
+        function showCover() {
+            // 镜像会话期间封面一律不进屏：需求是任何情况下都不能遮挡镜像。
+            if (mirroringActive) return;
+            if (cover.src !== FIXED_COVER_URL) cover.src = FIXED_COVER_URL;
+            cover.classList.remove('hidden');
+        }
+
+        function hideCover() {
+            cover.classList.add('hidden');
+        }
+
+        function showCastImage(url) {
+            // 镜像会话期间不切换展示层：迟到的投图请求不能把镜像顶掉。
+            if (!url || mirroringActive) return;
+            cafMediaPending = false;
+            cafMediaActive = false;
+            hideMirrorLayer();
+            hideCAFLayer();
+            if (castImage.src !== url) castImage.src = url;
+            castImage.classList.remove('hidden');
+            hideCover();
+        }
+
+        function hideCastImage() {
+            castImage.classList.add('hidden');
+        }
+
+        function hideMirrorLayer() {
+            mirrorVideo.classList.add('hidden');
+            mirrorVideo.srcObject = null;
+        }
+
+        function showMirrorLayer() {
+            cafMediaPending = false;
+            cafMediaActive = false;
+            hideCastImage();
+            hideCAFLayer();
+            mirrorVideo.classList.remove('hidden');
+        }
+
+        function hideCAFLayer() {
+            cafVideo.classList.add('hidden');
+        }
+
+        function showCAFLayer() {
+            hideCastImage();
+            hideMirrorLayer();
+            cafVideo.classList.remove('hidden');
+        }
+
+        function clearMirrorTimers() {
+            if (coverTimer) { clearTimeout(coverTimer); coverTimer = null; }
+            if (negotiationTimer) { clearTimeout(negotiationTimer); negotiationTimer = null; }
+            if (offerWaitTimer) { clearTimeout(offerWaitTimer); offerWaitTimer = null; }
+            if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+            if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
+            if (mirrorFrameWatch) { clearInterval(mirrorFrameWatch); mirrorFrameWatch = null; }
+        }
+
+        function stopWebRTCConnection() {
+            stopHeartbeat();
+            stopMirrorAudio();
+            clearMirrorTimers();
+            wsGeneration += 1;
+            mirrorVideoLive = false;
+            firstFrameSeen = false;
+            offerReceived = false;
+            readyResendCount = 0;
+            frameStallSince = 0;
+            pendingRemoteCandidates = [];
+            signalingChain = Promise.resolve();
+            if (ws) {
+                ws.onclose = null;
+                ws.close();
+                ws = null;
+            }
+            if (pc) {
+                pc.close();
+                pc = null;
+            }
+            mirrorVideo.srcObject = null;
+        }
+
+        function stopCAFPlayback() {
+            // 只有本次确实在放投图/投屏媒体时才需要释放 CAF 元素；
+            // 连接后直接镜像（还没投过任何东西）不动它，避免干扰 CAF 自身的初始化。
+            const cafMediaInUse = cafMediaActive || cafMediaPending || !castImage.classList.contains('hidden');
+            try {
+                playerManager.stop();
+            } catch (e) {}
+            cafMediaPending = false;
+            cafMediaActive = false;
+            // 投图/投视频后 CAF 的媒体元素里还留着 src，投屏会话没有真正释放；
+            // 镜像只用 mirrorVideo，残留会话会把播放焦点留在 cafVideo 上导致镜像起不来。
+            if (cafMediaInUse && cafVideo.hasAttribute('src')) {
+                try {
+                    cafVideo.pause();
+                    cafVideo.removeAttribute('src');
+                    cafVideo.load();
+                } catch (e) {}
+            }
+        }
+
+        function prepareMirrorPlayback() {
+            cafMediaPending = false;
+            cafMediaActive = false;
+            mirroringActive = true;
+            restartCount = 0;
+            stopCAFPlayback();
+            stopWebRTCConnection();
+            showMirrorLayer();
+            // 镜像层是最高层且已全屏，等待首帧期间也不盖封面：
+            // 需求是任何情况下镜像都不能被遮挡，宁可短暂黑底。
+            hideCover();
+            startMirrorFrameWatch();
+        }
+
+        function prepareCAFPlayback() {
+            // 镜像会话期间不接受媒体负载抢屏，只有显式 stop 才结束镜像。
+            if (mirroringActive) return;
+            mirroringActive = false;
+            signalingServerIP = null;
+            cafMediaPending = true;
+            cafMediaActive = false;
+            stopWebRTCConnection();
+            showCAFLayer();
+            hideCover();
+        }
+
+        function closeWebRTC() {
+            mirroringActive = false;
+            signalingServerIP = null;
+            stopWebRTCConnection();
+            hideMirrorLayer();
+            if (!cafMediaActive && !cafMediaPending) {
+                showCover();
+            }
+        }
+
+        function shouldShowIdleCover() {
+            return hasSenderConnected && !mirroringActive && !cafMediaActive && !cafMediaPending;
+        }
+
+        const context = cast.framework.CastReceiverContext.getInstance();
+        const playerManager = context.getPlayerManager();
+        let hasSenderConnected = false;
+
+        const CUSTOM_CHANNEL = 'urn:x-cast:com.screenmirror.webrtc';
+
+        context.addCustomMessageListener(CUSTOM_CHANNEL, (event) => {
+            let data = event.data;
+            if (typeof data === 'string') {
+                try {
+                    data = JSON.parse(data);
+                } catch (e) {
+                    console.error('Failed to parse custom message JSON:', e);
+                    return;
+                }
+            }
+
+            if (data.type === 'start' && data.signalingIP) {
+                // 发送端通道重连、端口同步都会重发 start；镜像已经在出画时不能拆掉现有连接，
+                // 否则每次重发都会把正常画面打断并退回封面。
+                if (mirroringActive && releaseCoverWhenMirrorRenders()) {
+                    console.warn('Mirror start ignored: mirror already rendering');
+                    return;
+                }
+                signalingServerIP = data.signalingIP;
+                signalingServerPort = Number(data.signalingPort || 1118);
+                prepareMirrorPlayback();
+                connectWebRTC(signalingServerIP, signalingServerPort);
+            } else if (data.type === 'stop') {
+                closeWebRTC();
+            }
+        });
+
+        try {
+            context.addEventListener(cast.framework.system.EventType.SENDER_CONNECTED, () => {
+                hasSenderConnected = true;
+                if (shouldShowIdleCover()) {
+                    showCover();
+                }
+            });
+            context.addEventListener(cast.framework.system.EventType.SENDER_DISCONNECTED, () => {
+                hasSenderConnected = false;
+                // 手机镜像开始时宿主 App 会切到后台拉起录屏，Cast 发送端随之短暂断开重连；
+                // WebRTC 流由手机独立推送，与 Cast 会话无关。这里若拆掉连接，发送端重连后
+                // 不会再补发 start，电视就会永久停在封面。
+                if (mirroringActive) {
+                    console.warn('Sender disconnected during mirroring, keep WebRTC session');
+                    return;
+                }
+                cafMediaPending = false;
+                cafMediaActive = false;
+                signalingServerIP = null;
+                stopCAFPlayback();
+                stopWebRTCConnection();
+                hideCover();
+                hideCastImage();
+                hideMirrorLayer();
+                hideCAFLayer();
+            });
+        } catch (e) {
+            console.warn('Cast sender event listener setup failed:', e);
+        }
+
+        try {
+            playerManager.setMediaElement(cafVideo);
+
+            const playbackConfig = new cast.framework.PlaybackConfig();
+            playbackConfig.autoResumeDuration = 5;
+            playbackConfig.autoPauseDuration = 0;
+            playerManager.setPlaybackConfig(playbackConfig);
+
+            function looksLikeImageUrl(url) {
+                if (!url) return false;
+                const u = String(url).toLowerCase();
+                return (
+                    u.endsWith('.jpg') ||
+                    u.endsWith('.jpeg') ||
+                    u.endsWith('.png') ||
+                    u.endsWith('.webp') ||
+                    u.endsWith('.gif') ||
+                    u.includes('.jpg?') ||
+                    u.includes('.jpeg?') ||
+                    u.includes('.png?') ||
+                    u.includes('.webp?') ||
+                    u.includes('.gif?')
+                );
+            }
+
+            function looksLikeVideoUrl(url) {
+                if (!url) return false;
+                const u = String(url).toLowerCase();
+                return (
+                    u.endsWith('.mp4') ||
+                    u.endsWith('.m3u8') ||
+                    u.endsWith('.webm') ||
+                    u.endsWith('.mov') ||
+                    u.endsWith('.ts') ||
+                    u.endsWith('.mp3') ||
+                    u.endsWith('.m4a') ||
+                    u.includes('.mp4?') ||
+                    u.includes('.m3u8?') ||
+                    u.includes('/proxy/media/') ||
+                    u.includes('videoplayback')
+                );
+            }
+
+            function isPhotoMetadata(metadata) {
+                try {
+                    return metadata && metadata.metadataType === cast.framework.messages.MetadataType.PHOTO;
+                } catch (e) {
+                    return false;
+                }
+            }
+
+            playerManager.setMessageInterceptor(
+                cast.framework.messages.MessageType.LOAD,
+                (loadRequestData) => {
+                    try {
+                        const media = loadRequestData && loadRequestData.media;
+                        const contentId = media && media.contentId;
+                        // 镜像会话期间拒绝 LOAD：只做层切换不够，CAF 仍会把图片/媒体装进 cafVideo，
+                        // 投图留下的媒体会话会让镜像起不来。返回 null 让 CAF 取消本次加载。
+                        if (mirroringActive) {
+                            console.warn('Reject LOAD while mirroring, contentId=', contentId);
+                            return null;
+                        }
+                        const contentType = (media && media.contentType) ? String(media.contentType).toLowerCase() : '';
+                        const metadata = media && media.metadata;
+                        const isVideo =
+                            contentType.startsWith('video/') ||
+                            contentType.startsWith('audio/') ||
+                            contentType.includes('mpegurl') ||
+                            looksLikeVideoUrl(contentId);
+                        const isImage = !isVideo && (
+                            contentType.startsWith('image/') ||
+                            isPhotoMetadata(metadata) ||
+                            looksLikeImageUrl(contentId)
+                        );
+
+                        if (isImage && contentId) {
+                            mirroringActive = false;
+                            signalingServerIP = null;
+                            stopWebRTCConnection();
+                            stopCAFPlayback();
+                            hideCAFLayer();
+                            showCastImage(String(contentId));
+                        } else if (contentId) {
+                            prepareCAFPlayback();
+                        }
+                    } catch (e) {
+                        console.warn('LOAD interceptor failed:', e);
+                    }
+                    return loadRequestData;
+                }
+            );
+
+            playerManager.addEventListener(
+                cast.framework.events.EventType.PLAYER_STATE_CHANGED,
+                (event) => {
+                    // 镜像期间忽略 CAF 状态回调，避免迟到的非 IDLE 事件把镜像层盖掉。
+                    if (mirroringActive) return;
+                    const state = event && (event.playerState || event.value);
+                    if (state && state !== 'IDLE') {
+                        cafMediaPending = false;
+                        cafMediaActive = true;
+                        showCAFLayer();
+                        hideCover();
+                        return;
+                    }
+                    cafMediaActive = false;
+                    if (shouldShowIdleCover()) {
+                        hideCastImage();
+                        showCover();
+                    }
+                }
+            );
+
+            playerManager.addEventListener(
+                cast.framework.events.EventType.ERROR,
+                () => {
+                    cafMediaPending = false;
+                    cafMediaActive = false;
+                    if (shouldShowIdleCover()) {
+                        showCover();
+                    }
+                }
+            );
+        } catch (e) {
+            console.warn('PlayerManager setup failed:', e);
+        }
+
+        mirrorVideo.addEventListener('playing', () => {
+            releaseCoverWhenMirrorRenders();
+        }, { passive: true });
+
+        // MediaStream 起播的 loadeddata / canplay / resize 也是「已有可用画面」的信号，
+        // 只依赖 playing 会在部分接收端机型上一直留在封面。
+        ['loadeddata', 'canplay', 'resize'].forEach((eventName) => {
+            mirrorVideo.addEventListener(eventName, () => {
+                releaseCoverWhenMirrorRenders();
+            }, { passive: true });
+        });
+
+        cafVideo.addEventListener('playing', () => {
+            // 镜像期间 CAF 残留事件不能收走镜像封面。
+            if (mirroringActive) return;
+            cafMediaPending = false;
+            cafMediaActive = true;
+            hideCastImage();
+            hideCover();
+        }, { passive: true });
+
+        const options = new cast.framework.CastReceiverOptions();
+        options.disableIdleTimeout = true;
+        context.start(options);
+
+        // MARK: - 镜像音频播放
+
+        function ensureMirrorAudioCtx() {
+            if (!mirrorAudioCtx) {
+                const Ctx = window.AudioContext || window.webkitAudioContext;
+                if (!Ctx) return null;
+                mirrorAudioCtx = new Ctx();
+            }
+            if (mirrorAudioCtx.state === 'suspended') {
+                mirrorAudioCtx.resume().catch(() => {});
+            }
+            return mirrorAudioCtx;
+        }
+
+        function stopMirrorAudio() {
+            mirrorAudioStarted = false;
+            mirrorAudioAnchorCtx = 0;
+            mirrorAudioAnchorPts = 0;
+            if (mirrorAudioCtx) {
+                try { mirrorAudioCtx.close(); } catch (e) {}
+                mirrorAudioCtx = null;
+            }
+        }
+
+        // 32 字节头：GCA1 | version | channels | reserved | rate | frames |
+        //             flags | ptsUs(低/高) | payloadLength
+        function consumeMirrorAudio(buffer) {
+            if (!mirroringActive || !mirrorVideoLive || !buffer) return;
+            const dv = new DataView(buffer);
+            if (buffer.byteLength < 32) return;
+            if (dv.getUint32(0, false) !== 0x47434131) return;
+            const channels = dv.getUint8(5);
+            const sampleRate = dv.getUint32(8, true);
+            const frames = dv.getUint32(12, true);
+            const flags = dv.getUint32(16, true);
+            const ptsLow = dv.getUint32(20, true);
+            const ptsHigh = dv.getUint32(24, true);
+            const payloadLength = dv.getUint32(28, true);
+            if (!channels || !sampleRate || !frames) return;
+            if ((flags & 1) !== 0) return; // 当前只处理 Int16 PCM
+            const total = frames * channels;
+            if (buffer.byteLength < 32 + payloadLength || payloadLength < total * 2) return;
+            const littleEndian = (flags & 2) === 0; // kAudioFormatFlagIsBigEndian = 2
+            const pcm = new Float32Array(total);
+            for (let i = 0; i < total; i++) {
+                pcm[i] = dv.getInt16(32 + i * 2, littleEndian) / 32768;
+            }
+            scheduleMirrorAudio(pcm, channels, sampleRate, frames, ptsHigh * 0x100000000 + ptsLow);
+        }
+
+        function scheduleMirrorAudio(pcm, channels, sampleRate, frames, ptsUs) {
+            const ctx = ensureMirrorAudioCtx();
+            if (!ctx) return;
+            const ptsSec = ptsUs / 1e6;
+            const now = ctx.currentTime;
+            // 断流或 PTS 跳变时重新锚定，避免累计积压后延迟越来越大。
+            if (!mirrorAudioStarted || Math.abs(ptsSec - mirrorAudioAnchorPts) > 2) {
+                mirrorAudioAnchorPts = ptsSec;
+                mirrorAudioAnchorCtx = now + MIRROR_AUDIO_JITTER;
+                mirrorAudioStarted = true;
+            }
+            let when = mirrorAudioAnchorCtx + (ptsSec - mirrorAudioAnchorPts);
+            if (when < now + 0.02) when = now + 0.05;
+            const audioBuffer = ctx.createBuffer(channels, frames, sampleRate);
+            for (let c = 0; c < channels; c++) {
+                const plane = audioBuffer.getChannelData(c);
+                for (let i = 0; i < frames; i++) plane[i] = pcm[i * channels + c];
+            }
+            const source = ctx.createBufferSource();
+            source.buffer = audioBuffer;
+            source.connect(ctx.destination);
+            source.start(when);
+        }
+
+        // MARK: - 出画恢复
+
+        // 部分接收端机型上 MediaStream 的 playing 事件不会派发或只派发一次，
+        // 用真实帧状态兜底，避免「画面已经在播、封面还压在上面」。
+        function isMirrorFrameRendering() {
+            return mirrorVideo.srcObject !== null &&
+                mirrorVideo.readyState >= 2 &&
+                mirrorVideo.videoWidth > 0 &&
+                mirrorVideo.videoHeight > 0 &&
+                !mirrorVideo.paused;
+        }
+
+        function releaseCoverWhenMirrorRenders() {
+            if (!mirroringActive || !isMirrorFrameRendering()) return false;
+            firstFrameSeen = true;
+            if (coverTimer) { clearTimeout(coverTimer); coverTimer = null; }
+            if (negotiationTimer) { clearTimeout(negotiationTimer); negotiationTimer = null; }
+            if (offerWaitTimer) { clearTimeout(offerWaitTimer); offerWaitTimer = null; }
+            if (playRetryTimer) { clearTimeout(playRetryTimer); playRetryTimer = null; }
+            hideCover();
+            return true;
+        }
+
+        // 轮询兜底：事件全部丢失时也能在 0.5 秒内收起封面；
+        // 同时持续补播放请求，避免 play() 被策略静默挂起后一直停在黑帧。
+        function startMirrorFrameWatch() {
+            if (mirrorFrameWatch) return;
+            mirrorFrameWatch = setInterval(() => {
+                if (!mirroringActive) return;
+                hideCover();
+                // paused 或还没解出首帧都补一次播放：投图后 CAF 释放媒体元素时，
+                // 部分接收端会把镜像元素静默挂起，只靠事件等不到恢复。
+                if (mirrorVideo.srcObject &&
+                    (mirrorVideo.paused || mirrorVideo.readyState < 2) &&
+                    !playRetryTimer) {
+                    tryPlayMirrorVideo();
+                }
+                recoverStalledMirrorFrames();
+                releaseCoverWhenMirrorRenders();
+            }, 500);
+        }
+
+        // 连接已建立却迟迟没有帧：把镜像层和流重新挂一次（等价于停止再镜像时的层重置），
+        // 部分接收端在第一次 attach 流时会卡在“已连接、无画面”，只有重挂才出画。
+        function recoverStalledMirrorFrames() {
+            if (!pc || pc.connectionState !== 'connected') {
+                frameStallSince = 0;
+                return;
+            }
+            if (isMirrorFrameRendering()) {
+                frameStallSince = 0;
+                return;
+            }
+            const now = Date.now();
+            if (!frameStallSince) {
+                frameStallSince = now;
+                return;
+            }
+            if (now - frameStallSince < MIRROR_FRAME_STALL_REATTACH_MS) return;
+            frameStallSince = now;
+            const tracks = typeof pc.getReceivers === 'function'
+                ? pc.getReceivers().map((receiver) => receiver.track).filter((track) => track && track.kind === 'video' && track.readyState === 'live')
+                : [];
+            if (!tracks.length) return;
+            console.warn('Mirror frames stalled, reattach stream tracks=', tracks.length);
+            hideMirrorLayer();
+            showMirrorLayer();
+            mirrorVideo.srcObject = new MediaStream(tracks);
+            mirrorVideoLive = true;
+            tryPlayMirrorVideo();
+        }
+
+        function tryPlayMirrorVideo() {
+            if (!mirroringActive) return;
+            mirrorVideo.play().catch(() => {
+                if (!mirroringActive || playRetryTimer || firstFrameSeen) return;
+                playRetryTimer = setTimeout(() => {
+                    playRetryTimer = null;
+                    tryPlayMirrorVideo();
+                }, 500);
+            });
+        }
+
+        function startMirrorNegotiationTimer() {
+            if (negotiationTimer) { clearTimeout(negotiationTimer); }
+            negotiationTimer = setTimeout(() => {
+                negotiationTimer = null;
+                if (!mirroringActive || firstFrameSeen) return;
+                console.warn('Mirror negotiation timeout, restarting');
+                scheduleWERCRestart('negotiation timeout');
+            }, MIRROR_NEGOTIATION_TIMEOUT_MS);
+        }
+
+        // 发出 ready 后迟迟没有 offer：首次镜像时这条消息最容易丢在链路早期。
+        // 先补发 ready 让发送端重新出 offer，补够次数仍没有才交给整轮超时重建。
+        function startMirrorOfferWaitTimer() {
+            if (offerWaitTimer) { clearTimeout(offerWaitTimer); }
+            offerWaitTimer = setTimeout(() => {
+                offerWaitTimer = null;
+                if (!mirroringActive || offerReceived || firstFrameSeen) return;
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                if (readyResendCount >= MIRROR_READY_RESEND_MAX) return;
+                readyResendCount += 1;
+                console.warn('Mirror offer not received, resend ready attempt=', readyResendCount);
+                ws.send(JSON.stringify({ type: 'ready' }));
+                startMirrorOfferWaitTimer();
+            }, MIRROR_OFFER_WAIT_MS);
+        }
+
+        // 半协商状态（have-local-offer 等）或已失效的连接不能继续复用，
+        // 否则新一轮 offer 会被卡住，表现为首次镜像一直黑屏、停止再镜像才恢复。
+        function isPeerConnectionReusable() {
+            if (!pc) return false;
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') return false;
+            return pc.signalingState === 'stable';
+        }
+
+        function scheduleWERCRestart(reason) {
+            if (!mirroringActive || !signalingServerIP || restartTimer) return;
+            if (restartCount >= MIRROR_MAX_RESTARTS) {
+                // 重试上限后停在黑底而不是封面：镜像层始终在最上层，
+                // 用封面盖住会被要求里的「不得遮挡」判为遮挡。
+                console.warn('Mirror restart limit reached:', reason);
+                return;
+            }
+            restartCount += 1;
+            console.warn('Mirror restart scheduled:', reason, 'attempt=', restartCount);
+            restartTimer = setTimeout(() => {
+                restartTimer = null;
+                if (!mirroringActive || !signalingServerIP) return;
+                stopWebRTCConnection();
+                connectWebRTC(signalingServerIP, signalingServerPort);
+            }, MIRROR_RESTART_DELAY_MS);
+        }
+
+        function connectWebRTC(ip, port) {
+            signalingChain = Promise.resolve();
+            wsGeneration += 1;
+            const generation = wsGeneration;
+            const wsUrl = 'ws://' + ip + ':' + port;
+            ws = new WebSocket(wsUrl);
+            ws.binaryType = 'arraybuffer';
+            // 重连会先 stopWebRTCConnection 清定时器，这里补回兜底轮询，
+            // 否则重连后一旦事件丢失就没有任何收封面/补播放的路径。
+            startMirrorFrameWatch();
+
+            ws.onopen = () => {
+                if (!mirroringActive || generation !== wsGeneration) return;
+                // 上一轮没谈完的 pc（failed/closed 或半协商态）继续复用会卡住新 offer，
+                // 重连时重建才能真正恢复；已经 stable 的会话保持不动，避免打断在播的画面。
+                if (!isPeerConnectionReusable()) {
+                    if (pc) {
+                        console.warn('Recreate PeerConnection on reconnect, state=',
+                            pc.connectionState, 'signaling=', pc.signalingState);
+                    }
+                    createPeerConnection();
+                }
+                offerReceived = false;
+                readyResendCount = 0;
+                ws.send(JSON.stringify({ type: 'ready' }));
+                startHeartbeat();
+                startMirrorNegotiationTimer();
+                startMirrorOfferWaitTimer();
+            };
+
+            ws.onmessage = (event) => {
+                if (generation !== wsGeneration) return;
+                if (typeof event.data !== 'string') {
+                    consumeMirrorAudio(event.data);
+                    return;
+                }
+                const raw = event.data;
+                // 串行处理信令：避免 ICE 候选越过尚未完成的 setRemoteDescription。
+                signalingChain = signalingChain
+                    .then(() => handleSignalingMessage(raw, generation))
+                    .catch((error) => console.error('Signaling message failed:', error));
+            };
+
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+            };
+
+            ws.onclose = () => {
+                stopHeartbeat();
+                if (negotiationTimer) { clearTimeout(negotiationTimer); negotiationTimer = null; }
+                if (!mirroringActive || generation !== wsGeneration) return;
+                const closeIP = signalingServerIP;
+                const closePort = signalingServerPort;
+                setTimeout(() => {
+                    if (mirroringActive && closeIP && generation === wsGeneration) {
+                        connectWebRTC(closeIP, closePort);
+                    }
+                }, 3000);
+            };
+        }
+
+        function startHeartbeat() {
+            stopHeartbeat();
+            heartbeatTimer = setInterval(() => {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+                }
+            }, 10000);
+        }
+
+        function stopHeartbeat() {
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = null;
+            }
+        }
+
+        function createPeerConnection() {
+            if (pc) {
+                pc.close();
+                pc = null;
+            }
+
+            pc = new RTCPeerConnection({
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' }
+                ]
+            });
+
+            pc.ontrack = (event) => {
+                if (!mirroringActive) return;
+                showMirrorLayer();
+                // 部分重协商场景 event.streams 可能为空，直接绑定 track，避免 srcObject 一直为空。
+                mirrorVideo.srcObject = (event.streams && event.streams[0])
+                    ? event.streams[0]
+                    : new MediaStream([event.track]);
+                if (event.track.kind === 'video') {
+                    mirrorVideoLive = true;
+                    tryPlayMirrorVideo();
+                }
+            };
+
+            pc.onicecandidate = (event) => {
+                if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'ice-candidate',
+                        candidate: {
+                            candidate: event.candidate.candidate,
+                            sdpMid: event.candidate.sdpMid,
+                            sdpMLineIndex: event.candidate.sdpMLineIndex
+                        }
+                    }));
+                }
+            };
+
+            pc.onconnectionstatechange = () => {
+                if (!mirroringActive || !pc) return;
+                const state = pc.connectionState;
+                if (state === 'connected') {
+                    // 瞬时断连恢复后必须收回封面：playing 只在首帧派发一次。
+                    if (coverTimer) { clearTimeout(coverTimer); coverTimer = null; }
+                    releaseCoverWhenMirrorRenders();
+                    return;
+                }
+                if (state === 'disconnected') {
+                    // 给 ICE 一个恢复窗口，避免网络抖动时立刻盖封面且无法复原。
+                    if (!coverTimer) {
+                        coverTimer = setTimeout(() => {
+                            coverTimer = null;
+                            if (mirroringActive && pc && pc.connectionState !== 'connected') {
+                                showCover();
+                            }
+                        }, MIRROR_DISCONNECT_GRACE_MS);
+                    }
+                    return;
+                }
+                if (state === 'failed') {
+                    if (coverTimer) { clearTimeout(coverTimer); coverTimer = null; }
+                    showCover();
+                    scheduleWERCRestart('connection failed');
+                }
+            };
+        }
+
+        async function handleSignalingMessage(raw, generation) {
+            if (generation !== wsGeneration) return;
+            let message = null;
+            try {
+                message = JSON.parse(raw);
+            } catch (error) {
+                console.error('Bad signaling JSON:', error);
+                return;
+            }
+            if (message.type === 'offer') {
+                await handleOffer(message, generation);
+            } else if (message.type === 'ice-candidate') {
+                await handleIceCandidate(message, generation);
+            }
+        }
+
+        async function handleOffer(message, generation) {
+            if (!mirroringActive || generation !== wsGeneration) return;
+            offerReceived = true;
+            if (offerWaitTimer) { clearTimeout(offerWaitTimer); offerWaitTimer = null; }
+            // 半协商状态下无法应用新的远端 offer（重发 ready 后尤其容易命中），
+            // 直接换一条干净的连接，避免卡死在首次镜像。
+            if (!pc || (pc.signalingState !== 'stable' && pc.signalingState !== 'have-remote-offer')) {
+                if (pc) {
+                    console.warn('Recreate PeerConnection for new offer, signalingState=', pc.signalingState);
+                }
+                createPeerConnection();
+            }
+
+            try {
+                await pc.setRemoteDescription(new RTCSessionDescription({
+                    type: 'offer',
+                    sdp: message.sdp
+                }));
+                if (generation !== wsGeneration) return;
+                // 候选中继常在 offer 处理期间到达；远端描述就绪后统一补加，避免被丢弃。
+                const pending = pendingRemoteCandidates.splice(0);
+                for (const candidate of pending) {
+                    await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+                }
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                if (generation !== wsGeneration) return;
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({
+                        type: 'answer',
+                        sdp: answer.sdp
+                    }));
+                }
+                startMirrorNegotiationTimer();
+            } catch (error) {
+                console.error('Failed to handle offer:', error);
+                if (generation === wsGeneration) {
+                    scheduleWERCRestart('offer failed');
+                }
+            }
+        }
+
+        async function handleIceCandidate(message, generation) {
+            if (!pc || !mirroringActive || generation !== wsGeneration) return;
+            if (!pc.remoteDescription) {
+                pendingRemoteCandidates.push(message.candidate);
+                return;
+            }
+            try {
+                await pc.addIceCandidate(new RTCIceCandidate(message.candidate));
+            } catch (error) {
+                console.error('Failed to add ICE candidate:', error);
+            }
+        }
+    </script>
+</body>
+</html>
